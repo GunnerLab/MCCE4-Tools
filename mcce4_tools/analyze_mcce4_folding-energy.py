@@ -4,10 +4,12 @@ Compare folded and unfolded MCCE runs by their pKa shifts.
 
 Each folded run is a direct child of the folded directory. The matching
 run is a direct child of the unfolded directory with an _unfolded suffix.
-Both runs need pK.out, and the folded run supplies head3.lst.
+Each side independently reads pK.out (mcce) or mcce-ml_inference.csv (mcce-ml).
+Solution pKas come from folded head3.lst, with ML pKa0 as a fallback.
 
 Usage:
     python analyze_mcce4_folding-energy.py --folded_dir . --unfolded_dir unfolded
+    python analyze_mcce4_folding-energy.py --folded_dir .. --unfolded_dir . --unfolded_source mcce-ml
 """
 
 import os
@@ -15,6 +17,8 @@ import sys
 import logging
 import argparse
 import csv
+import math
+import re
 from statistics import mean
 from typing import Dict, List, Tuple
 
@@ -22,6 +26,9 @@ log = logging.getLogger(__name__)
 SUMMARY_FILENAME = 'folding_energies.csv'
 REPORT_FILENAME = '{run}_folded_vs_unfolded.txt'
 LOG_FILENAME = 'analyze_mcce4_folding-energy.log'
+SOURCE_FILES = {'mcce': 'pK.out', 'mcce-ml': 'mcce-ml_inference.csv'}
+ML_SIGNS = {'ASP': '-', 'GLU': '-', 'TYR': '-',
+            'HIS': '+', 'LYS': '+', 'ARG': '+'}
 
 
 def parse_pka_value(pka_str: str) -> float:
@@ -34,10 +41,9 @@ def parse_pk_out(filepath: str) -> Dict[str, float]:
     try:
         with open(filepath, 'r') as f:
             for line in f.readlines()[1:]:
-                if line.strip() and len(line) > 20:
+                if line.strip():
                     try:
-                        residue = line[0:14].strip()
-                        pka_str = line[18:24].strip()
+                        residue, pka_str = line.split()[:2]
                         if residue and pka_str:
                             residue_pka[residue] = parse_pka_value(pka_str)
                     except (ValueError, IndexError):
@@ -45,6 +51,41 @@ def parse_pk_out(filepath: str) -> Dict[str, float]:
     except FileNotFoundError:
         pass
     return residue_pka
+
+
+def parse_ml_csv(filepath: str) -> Tuple[Dict[str, float], Dict[str, float]]:
+    """Convert GLUB0005 to the MCCE key GLU-B0005_; use predicted pKa."""
+    pkas, references = {}, {}
+    with open(filepath, newline='') as handle:
+        reader = csv.DictReader(handle)
+        required = {'resi+chainId+resid', 'Pred_pKa', 'pKa0'}
+        if not required.issubset(reader.fieldnames or []):
+            raise ValueError(f"{filepath}: required CSV columns: {sorted(required)}")
+        for number, row in enumerate(reader, start=2):
+            tag = (row['resi+chainId+resid'] or '').strip()
+            match = re.fullmatch(r'([A-Z]{3})(.)(-?\d+)', tag)
+            if not match or match[1] not in ML_SIGNS:
+                raise ValueError(f"{filepath}:{number}: unsupported residue ID {tag!r}")
+            res, chain, resid = match.groups()
+            key = f'{res}{ML_SIGNS[res]}{chain}{int(resid):04d}_'
+            if key in pkas:
+                raise ValueError(f"{filepath}:{number}: duplicate residue {tag}")
+            try:
+                prediction = float(row['Pred_pKa'])
+                reference = float(row['pKa0'])
+                if not all(map(math.isfinite, (prediction, reference))):
+                    raise ValueError('nonfinite pKa')
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"{filepath}:{number}: invalid pKa value") from error
+            pkas[key], references[key] = prediction, reference
+    return pkas, references
+
+
+def read_run(path: str, source: str) -> Tuple[Dict[str, float], Dict[str, float]]:
+    filename = os.path.join(path, SOURCE_FILES[source])
+    if source == 'mcce-ml':
+        return parse_ml_csv(filename)
+    return parse_pk_out(filename), {}
 
 
 def parse_head3_lst(filepath: str) -> Dict[str, float]:
@@ -70,49 +111,36 @@ def parse_head3_lst(filepath: str) -> Dict[str, float]:
 
 
 def count_pka_residues(filepath: str) -> int:
-    count = 0
-    try:
-        with open(filepath, 'r') as f:
-            for line in f.readlines()[1:]:
-                if line.strip() and len(line) > 20:
-                    try:
-                        residue = line[0:14].strip()
-                        pka_str = line[18:24].strip()
-                        if residue and pka_str:
-                            parse_pka_value(pka_str)
-                            count += 1
-                    except (ValueError, IndexError):
-                        continue
-    except FileNotFoundError:
-        pass
-    return count
+    return len(parse_pk_out(filepath))
 
 
-def discover_pairs(folded_dir: str, unfolded_dir: str) -> List[Tuple[str, str, str]]:
+def discover_pairs(folded_dir: str, unfolded_dir: str,
+                   folded_source: str = 'mcce', unfolded_source: str = 'mcce') -> List[Tuple[str, str, str]]:
     pairs = []
     for name in sorted(os.listdir(folded_dir)):
         folded_path = os.path.join(folded_dir, name)
         unfolded_path = os.path.join(unfolded_dir, f"{name}_unfolded")
-        folded_pk = os.path.join(folded_path, 'pK.out')
-        unfolded_pk = os.path.join(unfolded_path, 'pK.out')
+        folded_pk = os.path.join(folded_path, SOURCE_FILES[folded_source])
+        unfolded_pk = os.path.join(unfolded_path, SOURCE_FILES[unfolded_source])
         if not os.path.isfile(folded_pk) or not os.path.isfile(unfolded_pk):
             continue
 
-        folded_count = count_pka_residues(folded_pk)
-        unfolded_count = count_pka_residues(unfolded_pk)
-        if folded_count != unfolded_count:
-            log.warning("%s has %d folded and %d unfolded pKa entries",
-                        name, folded_count, unfolded_count)
         pairs.append((name, folded_path, unfolded_path))
     return pairs
 
 
-def compare_pair(folded_path: str, unfolded_path: str) -> List[Dict]:
-    folded_pkas = parse_pk_out(os.path.join(folded_path, 'pK.out'))
-    unfolded_pkas = parse_pk_out(os.path.join(unfolded_path, 'pK.out'))
-    solution_pkas = parse_head3_lst(os.path.join(folded_path, 'head3.lst'))
+def compare_pair(folded_path: str, unfolded_path: str,
+                 folded_source: str = 'mcce', unfolded_source: str = 'mcce') -> List[Dict]:
+    folded_pkas, folded_refs = read_run(folded_path, folded_source)
+    unfolded_pkas, unfolded_refs = read_run(unfolded_path, unfolded_source)
+    solution_pkas = {**unfolded_refs, **folded_refs,
+                     **parse_head3_lst(os.path.join(folded_path, 'head3.lst'))}
 
     common = sorted(set(folded_pkas.keys()) & set(unfolded_pkas.keys()))
+    if len(common) != len(folded_pkas) or len(common) != len(unfolded_pkas):
+        log.warning("%s: matching %d residues; excluding %d folded and %d unfolded entries",
+                    os.path.basename(folded_path), len(common),
+                    len(folded_pkas) - len(common), len(unfolded_pkas) - len(common))
     results = []
     for residue in common:
         f_pka = folded_pkas[residue]
@@ -156,7 +184,7 @@ def calculate_free_energies(comparison_data: List[Dict]) -> Dict[str, float]:
         g_unfolded += coeff * (d['unfolded_pka'] - sol_pka)
 
     if skipped:
-        log.info(f"    Warning: {skipped} residues skipped (no solution pKa in head3.lst)")
+        log.info(f"    Warning: {skipped} residues skipped (no solution pKa reference)")
 
     return {
         'g_folded': g_folded,
@@ -167,9 +195,13 @@ def calculate_free_energies(comparison_data: List[Dict]) -> Dict[str, float]:
 
 def write_comparison_file(mutation: str, comparison_data: List[Dict],
                           free_energies: Dict[str, float], output_file: str,
-                          *, unfolded_name: str):
+                          *, unfolded_name: str, folded_source: str = 'mcce',
+                          unfolded_source: str = 'mcce'):
     with open(output_file, 'w') as f:
         f.write(f"Folded vs Unfolded Comparison: {mutation} vs {unfolded_name}\n")
+        f.write(f"Folded input: {SOURCE_FILES[folded_source]}\n")
+        f.write(f"Unfolded input: {SOURCE_FILES[unfolded_source]}\n")
+        f.write("Solution pKa: folded head3.lst; fallback to folded then unfolded ML pKa0\n")
         f.write(f"{'=' * 100}\n\n")
 
         header = (f"{'Residue Name':<15} {'Solution pKa':>15} {'Folded pKa':>15} "
@@ -215,6 +247,10 @@ def main():
                         help='Directory containing folded runs (default: %(default)s)')
     parser.add_argument('--unfolded_dir', default='unfolded',
                         help='Directory containing <run>_unfolded runs (default: %(default)s)')
+    parser.add_argument('--folded_source', '--folded-source', choices=SOURCE_FILES, default='mcce',
+                        help='Folded pKa source: mcce=pK.out, mcce-ml=mcce-ml_inference.csv (default: %(default)s)')
+    parser.add_argument('--unfolded_source', '--unfolded-source', choices=SOURCE_FILES, default='mcce',
+                        help='Unfolded pKa source (default: %(default)s)')
     parser.add_argument('--output_dir', default='energies_pKashift',
                         help='Directory for the summary, reports, and log (default: %(default)s)')
     args = parser.parse_args()
@@ -233,9 +269,11 @@ def main():
         ],
     )
 
-    pairs = discover_pairs(args.folded_dir, args.unfolded_dir)
+    log.info("Folded source: %s; unfolded source: %s", args.folded_source, args.unfolded_source)
+    pairs = discover_pairs(args.folded_dir, args.unfolded_dir, args.folded_source, args.unfolded_source)
     if not pairs:
-        log.error("No matching folded and unfolded runs with pK.out were found.")
+        log.error("No matching runs with folded %s and unfolded %s were found.",
+                  SOURCE_FILES[args.folded_source], SOURCE_FILES[args.unfolded_source])
         return 1
 
     summary_path = os.path.join(args.output_dir, SUMMARY_FILENAME)
@@ -244,8 +282,15 @@ def main():
         writer.writerow(['run', 'matched_residues', 'dG_folded_kcal_mol',
                          'dG_unfolded_kcal_mol', 'ddG_kcal_mol'])
         completed = 0
+        failed = 0
         for name, folded_path, unfolded_path in pairs:
-            comparison = compare_pair(folded_path, unfolded_path)
+            try:
+                comparison = compare_pair(folded_path, unfolded_path,
+                                          args.folded_source, args.unfolded_source)
+            except (OSError, ValueError) as error:
+                log.error("%s: %s", name, error)
+                failed += 1
+                continue
             if not comparison:
                 log.warning("%s has no matching residues", name)
                 continue
@@ -253,14 +298,16 @@ def main():
             energies = calculate_free_energies(comparison)
             report_path = os.path.join(args.output_dir, REPORT_FILENAME.format(run=name))
             write_comparison_file(name, comparison, energies, report_path,
-                                  unfolded_name=os.path.basename(unfolded_path))
+                                  unfolded_name=os.path.basename(unfolded_path),
+                                  folded_source=args.folded_source,
+                                  unfolded_source=args.unfolded_source)
             writer.writerow([name, len(comparison), f"{energies['g_folded']:.3f}",
                              f"{energies['g_unfolded']:.3f}", f"{energies['ddg']:.3f}"])
             completed += 1
             log.info("%s  ΔΔG = %.3f kcal/mol", name, energies['ddg'])
 
     log.info("Wrote %d comparison reports and %s", completed, summary_path)
-    return 0 if completed else 1
+    return 0 if completed and not failed else 1
 
 
 if __name__ == "__main__":
