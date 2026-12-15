@@ -6,10 +6,12 @@ Each folded run is a direct child of the folded directory. The matching
 run is a direct child of the unfolded directory with an _unfolded suffix.
 Each side independently reads pK.out (mcce) or mcce-ml_inference.csv (mcce-ml).
 Solution pKas come from folded head3.lst, with ML pKa0 as a fallback.
+NTR and CTR residues are excluded by default; use --include-ter to include them.
 
 Usage:
-    python analyze_mcce4_folding-energy.py --folded_dir . --unfolded_dir unfolded
-    python analyze_mcce4_folding-energy.py --folded_dir .. --unfolded_dir . --unfolded_source mcce-ml
+    python analyze_mcce_folding-energy.py --folded_dir . --unfolded_dir unfolded
+    python analyze_mcce_folding-energy.py --folded_dir .. --unfolded_dir . --unfolded_source mcce-ml
+    python analyze_mcce_folding-energy.py --include-ter
 """
 
 import os
@@ -25,7 +27,7 @@ from typing import Dict, List, Tuple
 log = logging.getLogger(__name__)
 SUMMARY_FILENAME = 'folding_energies.csv'
 REPORT_FILENAME = '{run}_folded_vs_unfolded.txt'
-LOG_FILENAME = 'analyze_mcce4_folding-energy.log'
+LOG_FILENAME = 'analyze_mcce_folding-energy.log'
 SOURCE_FILES = {'mcce': 'pK.out', 'mcce-ml': 'mcce-ml_inference.csv'}
 ML_SIGNS = {'ASP': '-', 'GLU': '-', 'TYR': '-',
             'HIS': '+', 'LYS': '+', 'ARG': '+'}
@@ -130,9 +132,15 @@ def discover_pairs(folded_dir: str, unfolded_dir: str,
 
 
 def compare_pair(folded_path: str, unfolded_path: str,
-                 folded_source: str = 'mcce', unfolded_source: str = 'mcce') -> List[Dict]:
+                 folded_source: str = 'mcce', unfolded_source: str = 'mcce',
+                 *, include_ter: bool = False) -> List[Dict]:
     folded_pkas, folded_refs = read_run(folded_path, folded_source)
     unfolded_pkas, unfolded_refs = read_run(unfolded_path, unfolded_source)
+    if not include_ter:
+        folded_pkas = {key: value for key, value in folded_pkas.items()
+                       if key[:3] not in ('NTR', 'CTR')}
+        unfolded_pkas = {key: value for key, value in unfolded_pkas.items()
+                         if key[:3] not in ('NTR', 'CTR')}
     solution_pkas = {**unfolded_refs, **folded_refs,
                      **parse_head3_lst(os.path.join(folded_path, 'head3.lst'))}
 
@@ -253,6 +261,8 @@ def main():
                         help='Unfolded pKa source (default: %(default)s)')
     parser.add_argument('--output_dir', default='energies_pKashift',
                         help='Directory for the summary, reports, and log (default: %(default)s)')
+    parser.add_argument('--include-ter', action='store_true',
+                        help='Include NTR and CTR residues in calculations (excluded by default)')
     args = parser.parse_args()
 
     for directory in (args.folded_dir, args.unfolded_dir):
@@ -270,6 +280,7 @@ def main():
     )
 
     log.info("Folded source: %s; unfolded source: %s", args.folded_source, args.unfolded_source)
+    log.info("NTR and CTR residues: %s", 'included' if args.include_ter else 'excluded')
     pairs = discover_pairs(args.folded_dir, args.unfolded_dir, args.folded_source, args.unfolded_source)
     if not pairs:
         log.error("No matching runs with folded %s and unfolded %s were found.",
@@ -286,7 +297,8 @@ def main():
         for name, folded_path, unfolded_path in pairs:
             try:
                 comparison = compare_pair(folded_path, unfolded_path,
-                                          args.folded_source, args.unfolded_source)
+                                          args.folded_source, args.unfolded_source,
+                                          include_ter=args.include_ter)
             except (OSError, ValueError) as error:
                 log.error("%s: %s", name, error)
                 failed += 1
